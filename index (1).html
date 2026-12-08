@@ -1,0 +1,1040 @@
+<!DOCTYPE html>
+<html lang="en-IN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Eastern District Learning Arena</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/d3/7.9.0/d3.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<script>
+/* ---------- standalone runtime: loads data.xlsx and draws the page ---------- */
+(() => {
+  const CALC = {}, SRC = {}, DRAWS = [], ONDATA = [];
+  let cache = {}, params = {}, loaded = false, failed = '';
+  const STORE = {start: null, weeks: {}};
+  window.LA_STORE = STORE;
+  const dash = window.dash = {
+    colors: ['#ff3d7f', '#7b4dff', '#12b886', '#3d8bff', '#ff8a3d', '#f59f00'],
+    calc(id, o) { CALC[id] = o; },
+    loader() {},
+    data(id) {
+      if (id in SRC) return {status: 'ok', data: SRC[id]};
+      if (CALC[id]) {
+        if (!loaded) return {status: failed ? 'error' : 'loading', data: null};
+        if (!(id in cache)) { cache[id] = CALC[id].fn(...CALC[id].inputs.map((i) => dash.data(i).data)); }
+        return {status: 'ok', data: cache[id]};
+      }
+      return {status: failed ? 'error' : 'loading', data: []};
+    },
+    draw(name, spec) { if (spec === undefined) { render(); return; } DRAWS.push({name, spec}); },
+    onData(fn) { ONDATA.push(fn); },
+    params() { return {...params}; },
+    setParams(o) { for (const k in o) { if (o[k] == null) delete params[k]; else params[k] = o[k]; } render(); },
+    resetParams() { params = {}; render(); },
+    setLink() {}, refresh() {}
+  };
+  function render() {
+    ONDATA.forEach((f) => { try { f(); } catch (e) { console.error(e); } });
+    for (const {name, spec} of DRAWS) {
+      document.querySelectorAll(`[data-draw="${name}"]`).forEach((el) => {
+        try {
+          if (typeof spec === 'function') spec(el);
+          else { if (!el._laMade) { el.replaceChildren(); el._laMade = spec.mount ? (spec.mount(el) || {}) : {}; } if (spec.update) spec.update(el, el._laMade); }
+        } catch (e) { console.error('draw ' + name, e); }
+      });
+    }
+  }
+  window.LA_render = render;
+  let t; window.addEventListener('resize', () => { clearTimeout(t); t = setTimeout(render, 120); });
+
+  /* ----- marathon store kept in memory, saved by downloading data.xlsx ----- */
+  const dirty = (on) => document.querySelectorAll('#save-banner').forEach((b) => { b.hidden = !on; });
+  function syncStore() {
+    SRC.race_start = STORE.start ? [STORE.start] : [];
+    SRC.race_weeks = Object.values(STORE.weeks).sort((a, b) => a.week - b.week);
+    cache = {};
+  }
+  window.claude = {use: async (n) => n === 'db' ? {
+    doc: (path) => ({set: async (d) => {
+      if (path.startsWith('data/marathon/start/')) STORE.start = {id: 'line', ...d};
+      else if (path.startsWith('data/marathon/weeks/')) { const id = path.split('/').pop(); STORE.weeks[id] = {id, ...d}; }
+      syncStore(); dirty(true); setTimeout(render, 0);
+    }})
+  } : n === 'downloads' ? {
+    save: async ({filename, data}) => { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([data], {type: 'text/csv;charset=utf-8'})); a.download = filename; document.body.appendChild(a); a.click(); a.remove(); }
+  } : null};
+
+  /* ----- reading data.xlsx ----- */
+  const rows = (wb, name) => wb.Sheets[name] ? XLSX.utils.sheet_to_json(wb.Sheets[name], {defval: ''}) : [];
+  function fromWorkbook(wb) {
+    SRC.learners = rows(wb, 'Learners');
+    SRC.minutes = rows(wb, 'Course Minutes');
+    const st = rows(wb, 'Marathon Start');
+    STORE.start = st.length ? {id: 'line', at: String(st[0]['Started at'] || ''), done: st.map((r) => String(r['Employee ID']).trim() + '=' + String(r['Completed at start'] || '').split(';').map((s) => s.trim()).filter(Boolean).join('|')).join(';')} : null;
+    STORE.weeks = {};
+    d3.groups(rows(wb, 'Marathon Weeks'), (r) => Number(r['Week'])).forEach(([w, l]) => {
+      const id = 'w' + String(w).padStart(2, '0');
+      STORE.weeks[id] = {id, week: w, closed: String(l[0]['Closed on'] || ''), km: l.filter((r) => String(r['Employee ID']).trim()).map((r) => String(r['Employee ID']).trim() + ':' + Number(r['km'] || 0)).join(';')};
+    });
+    syncStore();
+  }
+  window.LA_toWorkbook = () => {
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(SRC.learners), 'Learners');
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(SRC.minutes), 'Course Minutes');
+    const st = STORE.start ? String(STORE.start.done).split(';').filter(Boolean).map((s) => { const [id, m] = s.split('='); return {'Employee ID': id, 'Completed at start': (m || '').split('|').filter(Boolean).join('; '), 'Started at': STORE.start.at}; }) : [];
+    XLSX.utils.book_append_sheet(wb, st.length ? XLSX.utils.json_to_sheet(st) : XLSX.utils.aoa_to_sheet([['Employee ID', 'Completed at start', 'Started at']]), 'Marathon Start');
+    const wk = Object.values(STORE.weeks).sort((a, b) => a.week - b.week).flatMap((w) => { const l = String(w.km).split(';').filter(Boolean).map((s) => { const [id, k] = s.split(':'); return {'Week': w.week, 'Closed on': w.closed, 'Employee ID': id, 'km': Number(k)}; }); return l.length ? l : [{'Week': w.week, 'Closed on': w.closed, 'Employee ID': '', 'km': 0}]; });
+    XLSX.utils.book_append_sheet(wb, wk.length ? XLSX.utils.json_to_sheet(wk) : XLSX.utils.aoa_to_sheet([['Week', 'Closed on', 'Employee ID', 'km']]), 'Marathon Weeks');
+    return wb;
+  };
+  window.LA_loadExport = (wb) => {
+    const name = wb.SheetNames.find((n) => n.trim().toLowerCase() === 'module adoption base sheet') || (wb.Sheets['Learners'] ? 'Learners' : null);
+    if (!name) throw new Error('No "Module Adoption Base Sheet" tab in this file.');
+    const keep = ['Employee ID', 'Employee Name', 'Designation', 'Branch', 'District', 'Base (Y/N)', 'Module Name', 'Completion Status', 'Module Completion %', 'Total SmartCards', 'SMs Completed', 'Mail Id'];
+    const out = [];
+    for (const r of rows(wb, name)) {
+      const o = {}; for (const k in r) { const kk = k.replace(/\s+/g, ' ').trim(); if (keep.includes(kk)) o[kk] = typeof r[k] === 'string' ? r[k].trim() : r[k]; }
+      if (String(o['District'] || '').toLowerCase() !== 'eastern district' || String(o['Base (Y/N)'] || '').toLowerCase() !== 'yes') continue;
+      out.push(o);
+    }
+    if (!out.length) throw new Error('No Eastern District learners in base were found in this file.');
+    SRC.learners = out; cache = {}; dirty(true); render();
+    return out.length;
+  };
+  window.addEventListener('DOMContentLoaded', () => {
+    render();
+    fetch('data.xlsx?v=' + Date.now(), {cache: 'no-store'}).then((r) => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.arrayBuffer(); })
+      .then((b) => { fromWorkbook(XLSX.read(b, {type: 'array'})); loaded = true; render(); })
+      .catch((e) => { failed = e.message; document.querySelectorAll('#load-error').forEach((p) => { p.hidden = false; p.textContent = 'data.xlsx could not be loaded (' + e.message + '). Keep data.xlsx in the same folder as index.html and open the page through its web address, not by double-clicking the file.'; }); render(); });
+  });
+})();
+
+</script>
+<style>
+:root{--color-fg:#1d1a2e;--color-fg-muted:#5f5a73;--color-bg:#fbf8ff;--color-panel:#ffffff;--color-border-line:#e6e0f2;
+--font-anthropic-sans:"Segoe UI",system-ui,-apple-system,Roboto,Arial,sans-serif;--font-anthropic-serif:Georgia,"Times New Roman",serif;
+--cds-font-size-heading:20px;--cds-font-weight-medium:700;--cds-gap-md:16px;--cds-gap-xl:44px;--cds-pad-lg:18px;--cds-radius:16px;
+--cds-chart-grid:#efeaf7;--cds-text-secondary:#5f5a73;--cds-surface-popover:#fff;--cds-border:#ddd5ee;--cds-shadow-popover:0 8px 24px rgba(29,18,80,.18);
+--cds-dur-slow:.6s;--cds-ease-out:cubic-bezier(.2,.8,.2,1)}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;background:var(--color-bg);color:var(--color-fg);font-family:var(--font-anthropic-sans);line-height:1.5}
+.la-page{max-width:1240px;margin:0 auto;padding:clamp(14px,3vw,32px)}
+.dash-select{font:inherit;font-weight:700;border:2px solid var(--color-border-line);border-radius:10px;padding:7px 10px;background:#fff;color:var(--color-fg);min-height:40px}
+.la-banner{position:sticky;top:0;z-index:20;background:#ff3d7f;color:#fff;font-weight:800;padding:10px 16px;border-radius:12px;margin-bottom:12px;box-shadow:0 6px 18px rgba(255,61,127,.35)}
+.la-err{background:#fff1f1;border:2px solid #e03131;color:#8a1010;padding:12px 16px;border-radius:12px;font-weight:700}
+.la-file{font:inherit;color:#fff}
+.la-footer{color:var(--color-fg-muted);font-size:13px;margin-top:30px}
+
+.la{--sun:#ffc83d;--pink:#ff3d7f;--mint:#12b886;--sky:#3d8bff;--night:#1d1250;--grape:#7b4dff;font-family:var(--font-anthropic-sans);color:var(--color-fg)}
+.la *{box-sizing:border-box}
+.la h2.la-h{font-family:var(--font-anthropic-serif);font-weight:400;font-size:clamp(26px,3.6vw,38px);line-height:1.1;margin:0}
+.la h3{margin:0;font-size:var(--cds-font-size-heading);font-weight:var(--cds-font-weight-medium)}
+.la-sec{margin:0 0 var(--cds-gap-xl);scroll-margin-top:12px}
+.la-kick{display:inline-block;font-weight:700;font-size:13px;letter-spacing:.04em;text-transform:uppercase;border-radius:999px;padding:4px 12px;margin-bottom:8px;background:var(--sun);color:var(--night)}
+.la-lead{color:var(--color-fg-muted);margin:6px 0 16px;max-width:70ch}
+.la-card{background:var(--color-panel);border:1px solid var(--color-border-line);border-radius:var(--cds-radius);padding:var(--cds-pad-lg);position:relative}
+.la-grid{display:grid;gap:var(--cds-gap-md);grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr))}
+.la-num{font-variant-numeric:tabular-nums}
+.la-mute{color:var(--color-fg-muted)}
+/* hero */
+.la-hero{background:var(--night);color:#fff;border-radius:calc(var(--cds-radius)*2);padding:clamp(20px,4vw,40px);position:relative;overflow:hidden;margin-bottom:var(--cds-gap-xl)}
+.la-hero::before{content:"";position:absolute;right:-80px;top:-80px;width:260px;height:260px;border-radius:50%;background:radial-gradient(circle,var(--sun) 0 38%,transparent 39%),radial-gradient(circle,rgba(255,200,61,.25) 0 60%,transparent 61%);opacity:.9}
+.la-hero::after{content:"";position:absolute;left:-60px;bottom:-90px;width:220px;height:220px;border-radius:50%;background:var(--pink);opacity:.35}
+.la-hero>*{position:relative}
+.la-hero h1{font-family:var(--font-anthropic-serif);font-weight:400;font-size:clamp(32px,5.4vw,60px);line-height:1.02;margin:0 0 10px;color:#fff}
+.la-hero h1 em{font-style:normal;color:var(--sun)}
+.la-hero p{color:#e6dcff;margin:0;max-width:62ch}
+.la-hero .la-say{font-size:18px;color:#fff;margin-top:10px}
+.la-hero .la-say b{color:var(--sun)}
+.la-nav{display:flex;flex-wrap:wrap;gap:8px;margin-top:18px}
+.la-nav a{color:#fff;text-decoration:none;font-weight:700;font-size:14px;border:2px solid rgba(255,255,255,.35);border-radius:999px;padding:6px 14px}
+.la-nav a:hover{background:#fff;color:var(--night)}
+.la-kpis{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(min(100%,170px),1fr));margin-top:22px}
+.la-kpi{border-radius:18px;padding:14px 16px;color:var(--night)}
+.la-kpi:nth-child(1){background:var(--sun)}.la-kpi:nth-child(2){background:#9ff0d4}.la-kpi:nth-child(3){background:#ffb3cd}.la-kpi:nth-child(4){background:#c9b8ff}
+.la-kpi b{display:block;font-family:var(--font-anthropic-serif);font-weight:400;font-size:clamp(28px,3.4vw,40px);line-height:1.05}
+.la-kpi span{font-weight:700;font-size:14px}
+/* podium */
+.la-pod{display:grid;gap:14px;grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr))}
+.la-pc{border-radius:22px;padding:18px;color:var(--night);position:relative;min-height:150px}
+.la-pc.r1{background:linear-gradient(140deg,#ffe07a,var(--sun))}.la-pc.r2{background:linear-gradient(140deg,#e9edf5,#c5cedd)}.la-pc.r3{background:linear-gradient(140deg,#ffcf9e,#f0a060)}
+.la-pc .la-medal{width:46px;height:46px;border-radius:50%;display:grid;place-items:center;font-family:var(--font-anthropic-serif);font-size:24px;background:var(--night);color:#fff;margin-bottom:10px}
+.la-pc .la-nm{font-weight:800;font-size:19px;line-height:1.2}
+.la-pc .la-sub{font-size:14px;opacity:.85}
+.la-pc .la-hrs{font-family:var(--font-anthropic-serif);font-size:30px;margin-top:8px}
+.la-bt{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(min(100%,250px),1fr));margin-top:16px}
+.la-bt .la-card h3{margin-bottom:8px}
+.la-tr{display:grid;grid-template-columns:30px minmax(0,1fr) auto;gap:10px;align-items:center;padding:7px 0;border-top:1px dashed var(--color-border-line)}
+.la-rk{width:28px;height:28px;border-radius:50%;display:grid;place-items:center;font-weight:800;font-size:13px;background:var(--color-border-line)}
+.la-rk.g1{background:var(--sun);color:var(--night)}.la-rk.g2{background:#c5cedd;color:var(--night)}.la-rk.g3{background:#f0a060;color:var(--night)}
+.la-tr small{display:block;color:var(--color-fg-muted);font-size:12.5px}
+/* charts */
+.la-chart{position:relative;min-height:260px}
+.la-chart svg{display:block;width:100%;overflow:visible}
+.la-chart text{font-family:var(--font-anthropic-sans)}
+.la-tip{position:absolute;pointer-events:none;background:var(--cds-surface-popover);border:1px solid var(--cds-border);box-shadow:var(--cds-shadow-popover);border-radius:10px;padding:8px 10px;font-size:13px;line-height:1.35;max-width:240px;z-index:5;opacity:0;transition:opacity .12s}
+.la-tip b{display:block}
+.la-ctl{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:0 0 12px}
+.la-ctl label{font-weight:700;font-size:14px;display:flex;gap:8px;align-items:center}
+.la-two{display:grid;gap:var(--cds-gap-md);grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr))}
+/* badges */
+.la-bg{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr))}
+.la-b{border-radius:20px;padding:16px;border:3px solid var(--night);background:var(--color-panel)}
+.la-b .la-ico{width:52px;height:52px;border-radius:16px;display:grid;place-items:center;font-size:26px;margin-bottom:8px}
+.la-b b.la-c{display:block;font-family:var(--font-anthropic-serif);font-weight:400;font-size:32px;line-height:1}
+.la-b .la-bn{font-weight:800}
+.la-b p{margin:4px 0 0;font-size:13px;color:var(--color-fg-muted)}
+/* honour */
+.la-hr{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr))}
+.la-chip{display:inline-block;border-radius:999px;padding:3px 10px;margin:3px 4px 0 0;font-size:13px;font-weight:700;background:#ffe3ec;color:#8a1240}
+.la-chip.star{background:var(--sun);color:var(--night)}
+/* race */
+.la-race{background:var(--night);color:#fff;border-radius:calc(var(--cds-radius)*2);padding:clamp(18px,3.5vw,34px)}
+.la-race h2.la-h{color:#fff}
+.la-race .la-lead{color:#d8ccff}
+.la-race .la-card{background:#2a1d66;border-color:#3e2f85;color:#fff}
+.la-race .la-mute,.la-race small{color:#cfc3f5}
+.la-rtop{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:16px;align-items:end}
+.la-big{font-family:var(--font-anthropic-serif);font-size:clamp(32px,4.6vw,52px);line-height:1;color:var(--sun);text-align:right}
+.la-big small{display:block;font-family:var(--font-anthropic-sans);font-size:14px;font-weight:700;color:#cfc3f5}
+.la-dbar{position:relative;height:24px;border-radius:999px;background:rgba(255,255,255,.14);margin:30px 0 40px}
+.la-dbar>i{position:absolute;inset:0 auto 0 0;border-radius:999px;background:linear-gradient(90deg,var(--mint),var(--sun))}
+.la-dbar .cp{position:absolute;top:-22px;transform:translateX(-50%);font-size:12px;font-weight:700;color:#cfc3f5}
+.la-dbar .cp::after{content:"";position:absolute;left:50%;top:18px;width:2px;height:32px;background:rgba(255,255,255,.35)}
+.la-dbar .cp.end{transform:translateX(-100%)}.la-dbar .cp.end::after{left:auto;right:0}
+.la-dsay{position:absolute;top:32px;left:0;font-size:14px;font-weight:700}
+.la-stg{padding:10px 0;border-top:1px dashed #3e2f85}
+.la-stg b{color:var(--sun)}
+.la-md{display:inline-block;font-size:12px;font-weight:800;border-radius:999px;padding:1px 8px;margin:3px 4px 0 0;color:var(--night)}
+.la-md.Starter{background:#9ff0d4}.la-md.Halfway{background:#ffb27a}.la-md.Finisher{background:var(--sun)}
+.la-ctrl{margin-top:16px;background:#2a1d66;border:1px dashed #6d5bc4;border-radius:16px;padding:14px 16px}
+.la-ctrl summary{cursor:pointer;font-weight:800}
+.la-ctrl ol{margin:10px 0;padding-left:20px;color:#e6dcff}
+.la-btn{font:inherit;font-weight:800;border:0;border-radius:999px;padding:10px 18px;cursor:pointer;background:var(--pink);color:#fff;min-height:42px}
+.la-btn.alt{background:var(--sun);color:var(--night)}
+.la-btn:disabled{opacity:.5;cursor:not-allowed}
+.la-msg{font-weight:700;margin-top:8px}
+/* reminders */
+.la-tw{overflow:auto;max-height:520px;border:1px solid var(--color-border-line);border-radius:var(--cds-radius)}
+.la-t{border-collapse:collapse;width:100%;font-size:14px}
+.la-t th{position:sticky;top:0;background:var(--color-panel);text-align:left;padding:8px 10px;border-bottom:2px solid var(--color-border-line);font-size:13px}
+.la-t td{padding:8px 10px;border-bottom:1px solid var(--color-border-line);vertical-align:top}
+.la-t td.n{white-space:nowrap;text-align:right}
+.la-ta{width:100%;min-height:90px;font:inherit;font-size:13px;border:1px solid var(--color-border-line);border-radius:10px;padding:10px;background:var(--color-bg);color:var(--color-fg)}
+.la-acts{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:12px 0}
+:focus-visible{outline:3px solid var(--pink);outline-offset:2px}
+@media (max-width:600px){.la-rtop{grid-template-columns:minmax(0,1fr)}.la-big{text-align:left}}
+@media (prefers-reduced-motion:no-preference){.la-dbar>i{transition:width var(--cds-dur-slow) var(--cds-ease-out)}}
+@media print{.la-ctrl,.la-acts,.la-nav{display:none}}
+</style>
+</head>
+<body>
+
+
+<div class="la la-page">
+<div class="la-banner" id="save-banner" hidden>You have changes that aren't on the website yet. Open "Race control and weekly update" and download data.xlsx, then upload it to GitHub.</div>
+<p class="la-err" id="load-error" hidden></p>
+
+<header class="la-hero" id="top">
+  <span class="la-kick">Eastern District · ITC Sales &amp; Marketing</span>
+  <h1>The Learning <em>Arena</em></h1>
+  <p>Every course you fully complete adds its learning hours to your score. Branches are ranked by the share of assigned courses completed.</p>
+  <p class="la-say" data-draw="say">—</p>
+  <nav class="la-nav" aria-label="Sections">
+    <a href="#podium">Top learners</a><a href="#branches">Branches</a><a href="#modules">Modules</a><a href="#badges">Badges</a><a href="#honour">Honour roll</a><a href="#race">Marathon</a><a href="#remind">Reminders</a>
+  </nav>
+  <div class="la-kpis" id="kpis">
+    <div class="la-kpi"><b class="la-num dash-skeleton" data-draw="k-pct" data-source="district" data-field="pct" data-row="0">—</b><span>District completion</span></div>
+    <div class="la-kpi"><b class="la-num dash-skeleton" data-draw="k-hours" data-source="district" data-field="hours" data-row="0">—</b><span>Learning hours completed</span></div>
+    <div class="la-kpi"><b class="la-num dash-skeleton" data-draw="k-learners" data-source="district" data-field="learners" data-row="0">—</b><span>Learners</span></div>
+    <div class="la-kpi"><b class="la-num dash-skeleton" data-draw="k-stars" data-source="district" data-field="stars" data-row="0">—</b><span>Star Learners (every course done)</span></div>
+  </div>
+</header>
+
+<section class="la-sec" id="podium">
+  <span class="la-kick">Hall of fame</span>
+  <h2 class="la-h">Top 3 learners in the district</h2>
+  <p class="la-lead">Ranked by learning hours completed, then % of courses completed, then SmartCard progress. Learners level on all three share a place.</p>
+  <div class="la-pod" data-draw="podium" data-source="people"></div>
+  <h3 style="margin-top:26px">Top 3 in every branch</h3>
+  <div class="la-bt" data-draw="branchtop" data-source="people"></div>
+</section>
+
+<section class="la-sec" id="branches">
+  <span class="la-kick">Branch league</span>
+  <h2 class="la-h">How the branches compare</h2>
+  <p class="la-lead">Branch rank is set by the % of assigned courses completed. Switch the measure to compare branches another way.</p>
+  <div class="la-card" id="branch-chart-card">
+    <div class="la-ctl"><label>Compare by
+      <select class="dash-select" id="bmetric" aria-label="Compare branches by">
+        <option value="pct">Completion %</option>
+        <option value="hours_per_learner">Learning hours per learner</option>
+        <option value="stars_pct">Learners with 75%+ done</option>
+        <option value="hours">Total learning hours</option>
+      </select></label></div>
+    <div class="la-chart" data-draw="branchchart" data-source="branches"></div>
+  </div>
+</section>
+
+<section class="la-sec" id="modules">
+  <span class="la-kick">Course check</span>
+  <h2 class="la-h">Module-wise completion</h2>
+  <p class="la-lead">% of learners assigned each module who have completed it. Pick a branch to see its own picture.</p>
+  <div class="la-two">
+    <div class="la-card" id="module-chart-card">
+      <div class="la-ctl"><label>Branch <select class="dash-select" data-draw="mbranch" aria-label="Branch for module chart" data-source="branches"></select></label></div>
+      <div class="la-chart" data-draw="modchart" data-source="modules branch_modules"></div>
+    </div>
+    <div class="la-card" id="heat-card">
+      <h3>Every branch × every module</h3>
+      <p class="la-mute" style="margin:4px 0 10px;font-size:13px">Darker = more completed. Blank = module not assigned in that branch.</p>
+      <div class="la-chart" data-draw="heat" data-source="branch_modules"></div>
+    </div>
+  </div>
+</section>
+
+<section class="la-sec" id="badges">
+  <span class="la-kick">Badges</span>
+  <h2 class="la-h">Learning badges</h2>
+  <p class="la-lead">Every learner earns one level badge for the share of their assigned courses completed, and Compliance Heroes have finished PoSH, Code of Conduct and DEI.</p>
+  <div class="la-bg" data-source="badges">
+    <div class="la-b"><div class="la-ico" style="background:var(--sun)">★</div><div class="la-bn">Star Learner</div><b class="la-c la-num" data-draw="b-star" data-source="badges" data-field="learners" data-where="badge=Star%20Learner">—</b><p>Every assigned course completed</p></div>
+    <div class="la-b"><div class="la-ico" style="background:#ffb3cd">✦</div><div class="la-bn">Rising Star</div><b class="la-c la-num" data-draw="b-rising" data-source="badges" data-field="learners" data-where="badge=Rising%20Star">—</b><p>75% or more completed</p></div>
+    <div class="la-b"><div class="la-ico" style="background:#9ff0d4">◐</div><div class="la-bn">Halfway Hero</div><b class="la-c la-num" data-draw="b-half" data-source="badges" data-field="learners" data-where="badge=Halfway%20Hero">—</b><p>50% to 74% completed</p></div>
+    <div class="la-b"><div class="la-ico" style="background:#c9b8ff">➶</div><div class="la-bn">Warming Up</div><b class="la-c la-num" data-draw="b-warm" data-source="badges" data-field="learners" data-where="badge=Warming%20Up">—</b><p>Started, under 50% completed</p></div>
+    <div class="la-b"><div class="la-ico" style="background:#e9edf5">○</div><div class="la-bn">Yet to Start</div><b class="la-c la-num" data-draw="b-yet" data-source="badges" data-field="learners" data-where="badge=Yet%20to%20Start">—</b><p>No course completed yet</p></div>
+    <div class="la-b"><div class="la-ico" style="background:#7ad1ff">⛨</div><div class="la-bn">Compliance Hero</div><b class="la-c la-num" data-draw="b-comp" data-source="badges" data-field="learners" data-where="badge=Compliance%20Hero">—</b><p>PoSH, Code of Conduct and DEI all done</p></div>
+  </div>
+</section>
+
+<section class="la-sec" id="honour">
+  <span class="la-kick">Honour roll</span>
+  <h2 class="la-h">Honour roll</h2>
+  <p class="la-lead">Star Learners have completed every assigned course. Next in line are those with just one course to go.</p>
+  <div class="la-hr" data-draw="honour" data-source="people"></div>
+</section>
+
+<section class="la-sec la-race" id="race">
+  <div class="la-rtop">
+    <div><span class="la-kick" data-draw="r-kick">—</span>
+      <h2 class="la-h">Eastern Learning Marathon</h2>
+      <p class="la-lead">15 Dec 2026 to 15 Jan 2027 · 1 learning hour = 1 km. Each learner's route is the hours still pending on the start day, and every course completed during the race moves them, and their branch, down the track. Stages close every Monday.</p></div>
+    <div class="la-big" data-draw="r-big" data-source="race_district">—</div>
+  </div>
+  <div class="la-dbar" data-draw="r-bar" data-source="race_district"></div>
+  <div class="la-card" id="relay"><h3>Branch relay</h3><p class="la-mute" style="margin:4px 0 8px;font-size:13px" data-draw="r-note">—</p>
+    <div class="la-chart" data-draw="track" data-source="race_branches"></div></div>
+  <div class="la-two" style="margin-top:16px">
+    <div class="la-card" id="stages"><h3>Weekly stages</h3><div data-draw="stages" data-source="race_stages"></div></div>
+    <div class="la-card" id="top10"><h3>Top 10 runners</h3><div data-draw="top10" data-source="runners"></div></div>
+  </div>
+  <details class="la-ctrl" id="race-control">
+    <summary>Race control and weekly update (for the L&amp;D admin)</summary>
+    <ol>
+      <li><b>Load this week's export:</b> choose the Module Completion Dashboard Excel. The page switches to the new numbers on your screen only. <input class="la-file" type="file" id="export-file" accept=".xlsx,.xls" aria-label="This week's export"></li>
+      <li><b>On 15 Dec</b> (after loading that day's export) press <b>Fire the starting gun</b>. <b>Every Monday</b> after that, press <b>Close this week's stage</b>. On 15 Jan, close the last stage.</li>
+      <li><b>Download data.xlsx</b> and upload it to your GitHub repository in place of the old one. Everyone sees the update within a minute or two.</li>
+    </ol>
+    <div class="la-acts"><button class="la-btn alt" type="button" id="btn-start">Fire the starting gun</button><button class="la-btn" type="button" id="btn-stage">Close this week's stage</button><button class="la-btn alt" type="button" id="btn-save">Download data.xlsx</button></div>
+    <div class="la-msg" data-draw="r-msg" role="status"></div>
+    <div class="la-msg" data-draw="admin-msg" role="status"></div>
+  </details>
+</section>
+
+<section class="la-sec" id="remind">
+  <span class="la-kick">Follow-up</span>
+  <h2 class="la-h">Who still has courses to complete</h2>
+  <p class="la-lead">Filter by branch, course and status to get your reminder list. Download it for an Outlook mail merge, or copy the email addresses into the BCC line of one reminder email.</p>
+  <div class="la-card" id="remind-card">
+    <div class="la-ctl">
+      <label>Branch <select class="dash-select" data-draw="rbranch" aria-label="Reminder branch" data-source="branches"></select></label>
+      <label>Course <select class="dash-select" data-draw="rmodule" aria-label="Reminder course" data-source="modules"></select></label>
+      <label>Status <select class="dash-select" id="rstatus" aria-label="Reminder status">
+        <option value="pending">Not completed (any)</option><option value="0">Not started</option><option value="1">Started, not finished</option>
+      </select></label>
+    </div>
+    <p style="margin:0 0 10px;font-weight:700" data-draw="rcount">—</p>
+    <div class="la-tw"><table class="la-t" data-source="people" data-row-key="id">
+      <thead><tr><th data-field="name">Learner</th><th data-field="branch">Branch</th><th data-field="pending">Courses not completed</th><th data-field="pending_hours" style="text-align:right">Hours left</th></tr></thead>
+      <tbody data-draw="rtable"></tbody>
+    </table></div>
+    <div class="la-acts"><button class="la-btn" type="button" id="btn-dl">Download reminder list (CSV)</button><button class="la-btn alt" type="button" id="btn-copy">Copy email addresses</button></div>
+    <label style="font-weight:700;font-size:14px">Email addresses for the BCC line
+      <textarea class="la-ta" data-draw="remails" readonly aria-label="Email addresses"></textarea></label>
+    <label style="font-weight:700;font-size:14px;display:block;margin-top:12px">Reminder message (edit before sending)
+      <textarea class="la-ta" id="rtext" style="min-height:170px">Subject: A friendly reminder: your pending learning courses
+
+Hi,
+
+A quick reminder that some of your assigned learning courses are still pending. Every course you complete adds learning hours to your score and moves your branch up the Eastern District league.
+
+Please complete your pending courses this week. If you're stuck or need help accessing a course, reply to this email.
+
+Happy learning!
+
+Regards,
+L&amp;D, Eastern District</textarea></label>
+    <p class="la-msg" data-draw="rmsg" role="status"></p>
+  </div>
+</section>
+
+<p class="la-footer">Data: data.xlsx (Module Adoption Base Sheet, Eastern District, learners in base). Learning hours use the course minutes set by L&amp;D; 2 Wheeler counts 0 until its duration is added.</p>
+</div>
+
+<script>
+(() => {
+/* ---------- data: clean rows, scores, ranks ---------- */
+window.LA = {
+  START: '2026-12-15', END: '2027-01-15',
+  fmt1: (x) => (Math.round(x * 10) / 10).toLocaleString('en-IN', {minimumFractionDigits: 1, maximumFractionDigits: 1}),
+  fmt0: (x) => Math.round(x).toLocaleString('en-IN'),
+  today: () => { const d = new Date(); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); },
+  ok: (...ids) => ids.every((i) => dash.data(i).status === 'ok'),
+  tip(el) {
+    let t = el.querySelector(':scope > .la-tip');
+    if (!t) { t = document.createElement('div'); t.className = 'la-tip'; el.appendChild(t); }
+    return {
+      show(ev, title, lines) {
+        t.replaceChildren();
+        const b = document.createElement('b'); b.textContent = title; t.appendChild(b);
+        lines.forEach((l) => { const s = document.createElement('div'); s.textContent = l; t.appendChild(s); });
+        const r = el.getBoundingClientRect();
+        let x = ev.clientX - r.left + 12, y = ev.clientY - r.top + 12;
+        if (x + 240 > r.width) x = Math.max(0, ev.clientX - r.left - 250);
+        t.style.left = x + 'px'; t.style.top = y + 'px'; t.style.opacity = 1;
+      },
+      hide() { t.style.opacity = 0; }
+    };
+  }
+};
+
+dash.calc('learn', {
+  title: 'Learner course rows (Eastern District, in base)',
+  description: 'One row per learner and assigned course, with the course duration from the course minutes file. Branch names drop the "TM&D SL" prefix.',
+  inputs: ['learners', 'minutes'],
+  fn: (learners, minutes) => {
+    const get = (r, k) => { if (k in r) return r[k]; for (const x in r) if (x.replace(/\s+/g, ' ').trim() === k) return r[x]; return null; };
+    const mins = new Map(minutes.map((m) => [String(get(m, 'Module Name') || '').trim(), Number(get(m, 'Minutes')) || 0]));
+    const title = (s) => String(s || '').trim().toLowerCase().replace(/(^|[\s.'-])([a-z])/g, (a, p, c) => p + c.toUpperCase());
+    const branchName = (b) => { const s = String(b || '').replace(/^TM&D SL\s*/i, '').trim(); return /^EDO$/i.test(s) ? 'EDO (District Office)' : s; };
+    const out = [];
+    for (const r of learners) {
+      const dist = get(r, 'District'), base = get(r, 'Base (Y/N)');
+      if (dist != null && String(dist).trim().toLowerCase() !== 'eastern district') continue;
+      if (base != null && String(base).trim().toLowerCase() !== 'yes') continue;
+      const id = String(get(r, 'Employee ID') || '').trim().replace(/\.0$/, '');
+      if (!id) continue;
+      const st = String(get(r, 'Completion Status') || '').trim().toLowerCase();
+      const module = String(get(r, 'Module Name') || '').trim();
+      out.push({
+        id, name: title(get(r, 'Employee Name')), designation: title(get(r, 'Designation')),
+        branch: branchName(get(r, 'Branch')), email: String(get(r, 'Mail Id') || '').trim().toLowerCase(),
+        module, status: st === 'completed' ? 2 : st.startsWith('started') ? 1 : 0,
+        minutes: mins.get(module) || 0,
+        sc_total: Number(get(r, 'Total SmartCards')) || 0, sc_done: Number(get(r, 'SMs Completed')) || 0
+      });
+    }
+    return out;
+  }
+});
+
+dash.calc('people', {
+  title: 'Learner scores and ranks',
+  description: 'Per learner: courses assigned and completed, learning hours of completed courses, badge, pending courses, and district and branch rank (hours, then % completed, then SmartCard progress; ties share a place).',
+  inputs: ['learn'],
+  fn: (learn) => {
+    const by = new Map();
+    for (const r of learn) {
+      let p = by.get(r.id);
+      if (!p) by.set(r.id, p = {id: r.id, name: r.name, branch: r.branch, designation: r.designation, email: r.email, rows: []});
+      p.rows.push(r);
+    }
+    const comp = ['PoSH', 'Code of Conduct', 'DEI'];
+    const ppl = [...by.values()].map((p) => {
+      const done = p.rows.filter((r) => r.status === 2), left = p.rows.filter((r) => r.status !== 2);
+      const sct = p.rows.reduce((a, r) => a + r.sc_total, 0), scd = p.rows.reduce((a, r) => a + r.sc_done, 0);
+      const pct = done.length / p.rows.length;
+      const doneNames = new Set(done.map((r) => r.module));
+      const compAssigned = comp.filter((c) => p.rows.some((r) => r.module === c));
+      return {
+        id: p.id, name: p.name, branch: p.branch, designation: p.designation, email: p.email,
+        assigned: p.rows.length, completed: done.length, pct: Math.round(pct * 1000) / 10,
+        hours: Math.round(done.reduce((a, r) => a + r.minutes, 0) / 6) / 10,
+        max_hours: Math.round(p.rows.reduce((a, r) => a + r.minutes, 0) / 6) / 10,
+        pending_hours: Math.round(left.reduce((a, r) => a + r.minutes, 0) / 6) / 10,
+        sc_pct: sct ? Math.round(scd / sct * 1000) / 10 : 0,
+        badge: pct === 1 ? 'Star Learner' : pct >= 0.75 ? 'Rising Star' : pct >= 0.5 ? 'Halfway Hero' : pct > 0 ? 'Warming Up' : 'Yet to Start',
+        compliance: compAssigned.length > 0 && compAssigned.every((c) => doneNames.has(c)) ? 'yes' : 'no',
+        pending: left.map((r) => r.module).sort().join('; '),
+        not_started: left.filter((r) => r.status === 0).map((r) => r.module).sort().join('; '),
+        in_progress: left.filter((r) => r.status === 1).map((r) => r.module).sort().join('; '),
+        done_list: done.map((r) => r.module).sort().join('|')
+      };
+    });
+    const level = (a, b) => a.hours === b.hours && a.pct === b.pct && a.sc_pct === b.sc_pct;
+    const rankIn = (list, key) => {
+      const s = list.slice().sort((a, b) => b.hours - a.hours || b.pct - a.pct || b.sc_pct - a.sc_pct || a.name.localeCompare(b.name));
+      s.forEach((p, i) => {
+        let r = i; while (r > 0 && level(s[r - 1], p)) r--;
+        p[key] = r + 1;
+        p[key + '_joint'] = (i > 0 && level(s[i - 1], p)) || (i < s.length - 1 && level(s[i + 1], p)) ? 'yes' : 'no';
+      });
+    };
+    rankIn(ppl, 'rank');
+    const bb = d3.group(ppl, (p) => p.branch);
+    for (const l of bb.values()) rankIn(l, 'branch_rank');
+    return ppl.sort((a, b) => a.rank - b.rank || a.name.localeCompare(b.name));
+  }
+});
+
+dash.calc('district', {
+  title: 'District totals',
+  description: 'Eastern District learners, courses assigned and completed, completion %, learning hours and Star Learners.',
+  inputs: ['people'],
+  fn: (people) => {
+    const a = d3.sum(people, (p) => p.assigned), c = d3.sum(people, (p) => p.completed);
+    return [{learners: people.length, assigned: a, completed: c, pct: a ? Math.round(c / a * 1000) / 10 : 0,
+      hours: Math.round(d3.sum(people, (p) => p.hours) * 10) / 10, stars: people.filter((p) => p.badge === 'Star Learner').length}];
+  }
+});
+
+dash.calc('branches', {
+  title: 'Branch league',
+  description: 'Per branch: learners, courses assigned and completed, completion %, learning hours, hours per learner, share of learners with 75%+ done, and rank by completion % (then hours).',
+  inputs: ['people'],
+  fn: (people) => {
+    const rows = d3.groups(people, (p) => p.branch).map(([branch, l]) => {
+      const a = d3.sum(l, (p) => p.assigned), c = d3.sum(l, (p) => p.completed), h = d3.sum(l, (p) => p.hours);
+      return {branch, learners: l.length, assigned: a, completed: c, pct: a ? Math.round(c / a * 1000) / 10 : 0,
+        hours: Math.round(h * 10) / 10, hours_per_learner: Math.round(h / l.length * 10) / 10,
+        stars_pct: Math.round(l.filter((p) => p.pct >= 75).length / l.length * 1000) / 10};
+    });
+    rows.sort((x, y) => y.pct - x.pct || y.hours - x.hours);
+    rows.forEach((r, i) => { r.rank = i + 1; });
+    return rows;
+  }
+});
+
+dash.calc('modules', {
+  title: 'Module completion (district)',
+  description: 'Per course: learners assigned, completed, in progress, completion % and duration in minutes.',
+  inputs: ['learn'],
+  fn: (learn) => d3.groups(learn, (r) => r.module).map(([module, l]) => ({
+    module, assigned: l.length, completed: l.filter((r) => r.status === 2).length, in_progress: l.filter((r) => r.status === 1).length,
+    pct: Math.round(l.filter((r) => r.status === 2).length / l.length * 1000) / 10, minutes: l[0].minutes
+  })).sort((a, b) => b.pct - a.pct)
+});
+
+dash.calc('branch_modules', {
+  title: 'Module completion by branch',
+  description: 'Per branch and course: learners assigned, completed and completion %.',
+  inputs: ['learn'],
+  fn: (learn) => d3.flatGroup(learn, (r) => r.branch, (r) => r.module).map(([branch, module, l]) => ({
+    branch, module, assigned: l.length, completed: l.filter((r) => r.status === 2).length,
+    pct: Math.round(l.filter((r) => r.status === 2).length / l.length * 1000) / 10
+  }))
+});
+
+dash.calc('badges', {
+  title: 'Badge counts',
+  description: 'Learners holding each level badge, plus Compliance Heroes (PoSH, Code of Conduct and DEI completed).',
+  inputs: ['people'],
+  fn: (people) => ['Star Learner', 'Rising Star', 'Halfway Hero', 'Warming Up', 'Yet to Start'].map((b) => ({badge: b, learners: people.filter((p) => p.badge === b).length}))
+    .concat([{badge: 'Compliance Hero', learners: people.filter((p) => p.compliance === 'yes').length}])
+});
+
+/* ---------- Learning Marathon ---------- */
+dash.calc('runners', {
+  title: 'Marathon runners',
+  description: 'Per learner: route (learning hours pending when the race started; before the start, hours pending now), km run (hours of courses completed since the start), % of route and medals.',
+  inputs: ['people', 'learn', 'race_start'],
+  fn: (people, learn, race_start) => {
+    const st = race_start[0];
+    const base = new Map();
+    if (st && st.done) String(st.done).split(';').forEach((s) => { const [id, m] = s.split('='); if (id) base.set(id, new Set((m || '').split('|').filter(Boolean))); });
+    const rows = d3.group(learn, (r) => r.id);
+    return people.map((p) => {
+      let route, km;
+      if (st) {
+        const b = base.get(p.id) || new Set();
+        const mine = rows.get(p.id) || [];
+        route = mine.filter((r) => !b.has(r.module)).reduce((a, r) => a + r.minutes, 0) / 60;
+        km = mine.filter((r) => r.status === 2 && !b.has(r.module)).reduce((a, r) => a + r.minutes, 0) / 60;
+      } else { route = p.pending_hours; km = 0; }
+      route = Math.round(route * 10) / 10; km = Math.round(km * 10) / 10;
+      const med = [];
+      if (km > 0) med.push('Starter');
+      if (route > 0 && km >= route / 2) med.push('Halfway');
+      if (route > 0 && km >= route) med.push('Finisher');
+      return {id: p.id, name: p.name, branch: p.branch, route_km: route, km, pct: route ? Math.round(km / route * 1000) / 10 : 0, medals: med.join(' ')};
+    }).sort((a, b) => b.km - a.km || b.pct - a.pct || a.name.localeCompare(b.name));
+  }
+});
+
+dash.calc('race_branches', {
+  title: 'Marathon branch relay',
+  description: 'Per branch: total route km, km run, % of route covered, runners started and finished, and relay rank by % covered.',
+  inputs: ['runners'],
+  fn: (runners) => {
+    const r = d3.groups(runners, (x) => x.branch).map(([branch, l]) => {
+      const route = d3.sum(l, (x) => x.route_km), km = d3.sum(l, (x) => x.km);
+      return {branch, route_km: Math.round(route * 10) / 10, km: Math.round(km * 10) / 10, pct: route ? Math.round(km / route * 1000) / 10 : 0,
+        runners: l.length, started: l.filter((x) => x.km > 0).length, finished: l.filter((x) => x.medals.includes('Finisher')).length};
+    });
+    r.sort((a, b) => b.pct - a.pct || b.km - a.km || b.route_km - a.route_km);
+    r.forEach((x, i) => { x.rank = i + 1; });
+    return r;
+  }
+});
+
+dash.calc('race_district', {
+  title: 'Marathon district progress',
+  description: 'District route km, km run, % covered, runners started and finished, and whether the starting gun has been fired.',
+  inputs: ['runners', 'race_start'],
+  fn: (runners, race_start) => {
+    const route = d3.sum(runners, (x) => x.route_km), km = d3.sum(runners, (x) => x.km);
+    return [{route_km: Math.round(route * 10) / 10, km: Math.round(km * 10) / 10, pct: route ? Math.round(km / route * 1000) / 10 : 0,
+      runners: runners.length, started: runners.filter((x) => x.km > 0).length, finished: runners.filter((x) => x.medals.includes('Finisher')).length,
+      race_started: race_start.length ? 'yes' : 'no', started_on: race_start.length ? String(race_start[0].at || '').slice(0, 10) : ''}];
+  }
+});
+
+dash.calc('race_stages', {
+  title: 'Marathon weekly stages',
+  description: 'For each closed Monday stage, and the stage now running: km run by the district, the branch that covered the most of its route, and the top 3 movers.',
+  inputs: ['race_weeks', 'runners', 'race_start'],
+  fn: (race_weeks, runners, race_start) => {
+    if (!race_start.length) return [];
+    const parse = (s) => new Map(String(s || '').split(';').filter(Boolean).map((x) => { const [i, k] = x.split(':'); return [i, Number(k) || 0]; }));
+    const who = new Map(runners.map((r) => [r.id, r]));
+    const route = d3.rollup(runners, (l) => d3.sum(l, (x) => x.route_km), (x) => x.branch);
+    const weeks = race_weeks.slice().sort((a, b) => Number(a.week) - Number(b.week));
+    const snaps = weeks.map((w) => ({week: Number(w.week), from: '', to: String(w.closed || ''), km: parse(w.km), done: true}));
+    snaps.push({week: weeks.length + 1, to: '', km: new Map(runners.map((r) => [r.id, r.km])), done: false});
+    let prev = new Map(), prevTo = String(race_start[0].at || '').slice(0, 10);
+    return snaps.map((s) => {
+      const gain = new Map();
+      for (const [id, k] of s.km) { const d = k - (prev.get(id) || 0); if (d > 0) gain.set(id, d); }
+      const bg = d3.rollup([...gain], (l) => d3.sum(l, ([, d]) => d), ([id]) => (who.get(id) || {}).branch);
+      let win = null, wp = -1;
+      for (const [b, d] of bg) { const p = route.get(b) ? d / route.get(b) : 0; if (b && p > wp) { wp = p; win = b; } }
+      const movers = [...gain].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([id, d]) => { const r = who.get(id) || {name: id, branch: ''}; return `${r.name} (${r.branch}) ${Math.round(d * 10) / 10} km`; });
+      const row = {week: s.week, status: s.done ? 'closed' : 'running', from: prevTo, to: s.to, km: Math.round(d3.sum([...gain.values()]) * 10) / 10,
+        winner: win || '', winner_pct: win ? Math.round(wp * 1000) / 10 : 0, winner_km: win ? Math.round(bg.get(win) * 10) / 10 : 0, movers: movers.join(' · ')};
+      prev = s.km; prevTo = s.to;
+      return row;
+    }).reverse();
+  }
+});
+
+})();
+</script>
+
+<script>
+(() => {
+/* ---------- hero, podium, branch top 3 ---------- */
+const LA = window.LA;
+const setText = (el, s) => { el.textContent = s; };
+const stat = (...ids) => ids.map((i) => dash.data(i).status);
+const loadingOrNot = (el, ...ids) => {
+  const s = stat(...ids);
+  if (s.every((x) => x === 'ok')) { el.classList.remove('dash-skeleton'); return true; }
+  if (!s.includes('loading')) el.classList.remove('dash-skeleton');
+  return false;
+};
+
+dash.draw('say', (el) => {
+  if (!LA.ok('district', 'branches')) { el.textContent = '—'; return; }
+  const d = dash.data('district').data[0], b = dash.data('branches').data;
+  el.replaceChildren();
+  const add = (t, bold, src) => { const n = document.createElement(bold ? 'b' : 'span'); n.textContent = t; if (src) Object.entries(src).forEach(([k, v]) => n.setAttribute(k, v)); el.appendChild(n); };
+  add(LA.fmt0(d.completed), true, {'data-source': 'district', 'data-field': 'completed', 'data-row': '0'});
+  add(' of ');
+  add(LA.fmt0(d.assigned), true, {'data-source': 'district', 'data-field': 'assigned', 'data-row': '0'});
+  add(' assigned courses are done. ');
+  add(b[0].branch, true); add(' leads the branch league at ');
+  add(LA.fmt1(b[0].pct) + '%', true, {'data-source': 'branches', 'data-field': 'pct', 'data-where': 'branch=' + encodeURIComponent(b[0].branch)});
+  add('.');
+});
+const kpi = (name, field, f) => dash.draw(name, (el) => {
+  if (!loadingOrNot(el, 'district')) { el.textContent = '—'; return; }
+  el.textContent = f(dash.data('district').data[0][field]);
+});
+kpi('k-pct', 'pct', (v) => LA.fmt1(v) + '%');
+kpi('k-hours', 'hours', (v) => LA.fmt0(v) + ' h');
+kpi('k-learners', 'learners', LA.fmt0);
+kpi('k-stars', 'stars', LA.fmt0);
+
+const personMark = (n, p, field) => { n.setAttribute('data-source', 'people'); n.setAttribute('data-field', field); n.setAttribute('data-where', 'id=' + encodeURIComponent(p.id)); };
+const ORD = ['1st', '2nd', '3rd'];
+
+dash.draw('podium', (el) => {
+  el.replaceChildren();
+  if (!LA.ok('people')) { const s = document.createElement('p'); s.className = 'la-mute'; s.textContent = dash.data('people').status === 'loading' ? 'Loading…' : 'Learner data did not load.'; el.appendChild(s); return; }
+  dash.data('people').data.filter((p) => p.rank <= 3).forEach((p) => {
+    const c = document.createElement('div'); c.className = 'la-pc r' + p.rank;
+    const m = document.createElement('div'); m.className = 'la-medal'; m.textContent = p.rank; personMark(m, p, 'rank');
+    const nm = document.createElement('div'); nm.className = 'la-nm'; nm.textContent = p.name;
+    const sb = document.createElement('div'); sb.className = 'la-sub'; sb.textContent = `${p.branch} · ${p.designation}${p.rank_joint === 'yes' ? ' · joint ' + ORD[p.rank - 1] : ''}`;
+    const h = document.createElement('div'); h.className = 'la-hrs la-num'; h.textContent = LA.fmt1(p.hours) + ' h'; personMark(h, p, 'hours');
+    const pc = document.createElement('div'); pc.className = 'la-sub';
+    const pcs = document.createElement('span'); pcs.textContent = LA.fmt1(p.pct) + '%'; personMark(pcs, p, 'pct');
+    pc.append(pcs, ` of courses done · ${p.completed}/${p.assigned}`);
+    c.append(m, nm, sb, h, pc); el.appendChild(c);
+  });
+});
+
+dash.draw('branchtop', (el) => {
+  el.replaceChildren();
+  if (!LA.ok('people', 'branches')) return;
+  const ppl = dash.data('people').data;
+  dash.data('branches').data.forEach((b) => {
+    const card = document.createElement('div'); card.className = 'la-card';
+    const h = document.createElement('h3'); h.textContent = `#${b.rank} ${b.branch}`; card.appendChild(h);
+    ppl.filter((p) => p.branch === b.branch && p.branch_rank <= 3).sort((x, y) => x.branch_rank - y.branch_rank).forEach((p) => {
+      const r = document.createElement('div'); r.className = 'la-tr';
+      const k = document.createElement('span'); k.className = 'la-rk g' + p.branch_rank; k.textContent = p.branch_rank; personMark(k, p, 'branch_rank');
+      const n = document.createElement('span'); const nb = document.createElement('b'); nb.textContent = p.name; const sm = document.createElement('small'); sm.textContent = p.designation + (p.branch_rank_joint === 'yes' ? ' · joint ' + ORD[p.branch_rank - 1] : ''); n.append(nb, sm);
+      const v = document.createElement('b'); v.className = 'la-num'; v.textContent = LA.fmt1(p.hours) + ' h'; personMark(v, p, 'hours');
+      r.append(k, n, v); card.appendChild(r);
+    });
+    el.appendChild(card);
+  });
+});
+
+})();
+</script>
+
+<script>
+(() => {
+/* ---------- branch comparison, modules, heatmap ---------- */
+const LB = window.LA;
+const METRIC = {pct: ['Completion %', (v) => LB.fmt1(v) + '%'], hours_per_learner: ['Learning hours per learner', (v) => LB.fmt1(v) + ' h'], stars_pct: ['Learners with 75%+ done', (v) => LB.fmt1(v) + '%'], hours: ['Total learning hours', (v) => LB.fmt0(v) + ' h']};
+document.querySelectorAll('#bmetric').forEach((s) => s.addEventListener('change', () => dash.setParams({bmetric: s.value})));
+
+function hbars(el, rows, opt) {
+  const W = el.clientWidth; if (!W) return;
+  const narrow = W < 480;
+  const tip = LB.tip(el);
+  let svg = d3.select(el).select('svg');
+  if (svg.empty()) svg = d3.select(el).insert('svg', ':first-child').attr('role', 'img');
+  svg.attr('aria-label', opt.label);
+  const g0 = svg.selectAll('g.m').data([0]).join('g').attr('class', 'm');
+  const lab = g0.selectAll('text.tmp').data([0]).join('text').attr('class', 'tmp').attr('font-size', 13).attr('font-weight', 700);
+  let L = 0; rows.forEach((r) => { lab.text(opt.label_of(r)); L = Math.max(L, lab.node().getComputedTextLength()); }); lab.remove();
+  L = Math.min(L + 12, narrow ? W * 0.42 : 220);
+  const R = 70, bh = 30, H = rows.length * bh + 8;
+  svg.attr('viewBox', `0 0 ${W} ${H}`).attr('height', H);
+  const x = d3.scaleLinear().domain([0, opt.max || d3.max(rows, opt.val) || 1]).range([0, Math.max(10, W - L - R)]);
+  const g = g0.selectAll('g.row').data(rows, opt.key).join((e) => { const g = e.append('g').attr('class', 'row'); g.append('text').attr('class', 'lb'); g.append('rect').attr('class', 'bg'); g.append('rect').attr('class', 'br'); g.append('text').attr('class', 'vl'); return g; });
+  g.attr('transform', (d, i) => `translate(0,${i * bh})`);
+  g.select('text.lb').attr('x', L - 10).attr('y', bh / 2 + 4).attr('text-anchor', 'end').attr('font-size', 13).attr('font-weight', (d) => opt.bold && opt.bold(d) ? 800 : 600).style('fill', 'var(--color-fg)')
+    .text((d) => { const t = opt.label_of(d); return narrow && t.length > 18 ? t.slice(0, 17) + '…' : t; });
+  g.select('rect.bg').attr('x', L).attr('y', 6).attr('height', bh - 12).attr('rx', 8).attr('width', x.range()[1]).style('fill', 'var(--cds-chart-grid)');
+  g.select('rect.br').attr('x', L).attr('y', 6).attr('height', bh - 12).attr('rx', 8).attr('width', (d) => Math.max(2, x(opt.val(d)))).style('fill', (d, i) => opt.color(d, i));
+  g.select('text.vl').attr('x', (d) => L + x(opt.val(d)) + 6).attr('y', bh / 2 + 4).attr('font-size', 13).attr('font-weight', 800).style('fill', 'var(--color-fg)').text((d) => opt.fmt(opt.val(d)));
+  g.on('pointermove', (ev, d) => tip.show(ev, opt.label_of(d), opt.tip(d))).on('pointerleave', () => tip.hide());
+}
+
+dash.draw('branchchart', (el) => {
+  if (!LB.ok('branches')) { d3.select(el).selectAll('svg').remove(); return; }
+  const m = dash.params().bmetric || 'pct';
+  document.querySelectorAll('#bmetric').forEach((s) => { s.value = m; });
+  const rows = dash.data('branches').data.slice().sort((a, b) => b[m] - a[m]);
+  const pal = ['#ff3d7f', '#7b4dff', '#12b886', '#3d8bff', '#ff8a3d', '#e64980', '#0ca678', '#f59f00'];
+  hbars(el, rows, {key: (d) => d.branch, val: (d) => d[m], label_of: (d) => `#${d.rank} ${d.branch}`, max: m.endsWith('pct') ? 100 : null, fmt: METRIC[m][1],
+    color: (d) => d.rank === 1 ? '#f5b800' : pal[(d.rank - 1) % pal.length], label: `Branches compared by ${METRIC[m][0]}`,
+    tip: (d) => [`Rank #${d.rank} (by completion %)`, `${LB.fmt1(d.pct)}% of ${LB.fmt0(d.assigned)} courses completed`, `${LB.fmt0(d.hours)} learning hours · ${LB.fmt1(d.hours_per_learner)} h per learner`, `${d.learners} learners · ${LB.fmt1(d.stars_pct)}% at 75%+`]});
+});
+
+dash.draw('mbranch', (sel) => {
+  const b = dash.data('branches');
+  sel.replaceChildren(new Option('Whole district', ''), ...(b.status === 'ok' ? b.data.map((r) => r.branch).sort() : []).map((n) => new Option(n, n)));
+  sel.value = dash.params().mbranch || '';
+  sel.onchange = () => dash.setParams({mbranch: sel.value || null});
+});
+
+dash.draw('modchart', (el) => {
+  if (!LB.ok('modules', 'branch_modules')) { d3.select(el).selectAll('svg').remove(); return; }
+  const br = dash.params().mbranch || '';
+  const rows = br ? dash.data('branch_modules').data.filter((r) => r.branch === br).sort((a, b) => b.pct - a.pct) : dash.data('modules').data;
+  const col = (v) => v >= 80 ? '#12b886' : v >= 50 ? '#f5b800' : '#ff3d7f';
+  hbars(el, rows, {key: (d) => d.module, val: (d) => d.pct, max: 100, label_of: (d) => d.module.replace(/_/g, ' '), fmt: (v) => LB.fmt1(v) + '%',
+    color: (d) => col(d.pct), label: `Module completion % ${br ? 'in ' + br : 'across the district'}`,
+    tip: (d) => [`${LB.fmt1(d.pct)}% completed`, `${LB.fmt0(d.completed)} of ${LB.fmt0(d.assigned)} learners`]});
+});
+
+dash.draw('heat', (el) => {
+  if (!LB.ok('branch_modules', 'branches', 'modules')) { d3.select(el).selectAll('svg').remove(); return; }
+  const W = el.clientWidth; if (!W) return;
+  const tip = LB.tip(el);
+  const bs = dash.data('branches').data.map((b) => b.branch), ms = dash.data('modules').data.map((m) => m.module);
+  const cell = new Map(dash.data('branch_modules').data.map((r) => [r.branch + '|' + r.module, r]));
+  const narrow = W < 520, L = narrow ? 96 : 150, T = narrow ? 104 : 120;
+  const cw = Math.max(18, (W - L) / ms.length), ch = 28, H = T + bs.length * ch + 4;
+  let svg = d3.select(el).select('svg'); if (svg.empty()) svg = d3.select(el).insert('svg', ':first-child').attr('role', 'img').attr('aria-label', 'Completion % for each branch and module');
+  svg.attr('viewBox', `0 0 ${W} ${H}`).attr('height', H);
+  const c = d3.scaleSequential([0, 100], d3.interpolateRgbBasis(['#ffe3ec', '#ff7aa8', '#7b4dff', '#1d1250']));
+  svg.selectAll('text.mh').data(ms).join('text').attr('class', 'mh').attr('font-size', 11.5).attr('font-weight', 600).style('fill', 'var(--cds-text-secondary)')
+    .attr('transform', (d, i) => `translate(${L + i * cw + cw / 2 + 4},${T - 6}) rotate(-55)`).text((d) => { const t = d.replace(/_/g, ' '); return t.length > 16 ? t.slice(0, 15) + '…' : t; });
+  svg.selectAll('text.bh').data(bs).join('text').attr('class', 'bh').attr('x', L - 8).attr('y', (d, i) => T + i * ch + ch / 2 + 4).attr('text-anchor', 'end').attr('font-size', 12).attr('font-weight', 700).style('fill', 'var(--color-fg)')
+    .text((d) => narrow && d.length > 12 ? d.slice(0, 11) + '…' : d);
+  const data = bs.flatMap((b, i) => ms.map((m, j) => ({b, m, i, j, r: cell.get(b + '|' + m)})));
+  const g = svg.selectAll('g.c').data(data, (d) => d.b + '|' + d.m).join((e) => { const g = e.append('g').attr('class', 'c'); g.append('rect'); g.append('text'); return g; });
+  g.select('rect').attr('x', (d) => L + d.j * cw + 1).attr('y', (d) => T + d.i * ch + 1).attr('width', cw - 2).attr('height', ch - 2).attr('rx', 5)
+    .style('fill', (d) => d.r ? c(d.r.pct) : 'transparent').style('stroke', (d) => d.r ? 'none' : 'var(--cds-chart-grid)');
+  g.select('text').attr('x', (d) => L + d.j * cw + cw / 2).attr('y', (d) => T + d.i * ch + ch / 2 + 4).attr('text-anchor', 'middle').attr('font-size', cw < 34 ? 9.5 : 11).attr('font-weight', 700)
+    .style('fill', (d) => d.r && d.r.pct > 45 ? '#fff' : '#1d1250').text((d) => d.r && cw >= 26 ? Math.round(d.r.pct) : '');
+  g.on('pointermove', (ev, d) => d.r ? tip.show(ev, `${d.b} · ${d.m.replace(/_/g, ' ')}`, [`${LB.fmt1(d.r.pct)}% completed`, `${d.r.completed} of ${d.r.assigned} learners`]) : tip.show(ev, `${d.b} · ${d.m.replace(/_/g, ' ')}`, ['Not assigned in this branch'])).on('pointerleave', () => tip.hide());
+});
+
+/* ---------- badges, honour roll ---------- */
+[['b-star', 'Star Learner'], ['b-rising', 'Rising Star'], ['b-half', 'Halfway Hero'], ['b-warm', 'Warming Up'], ['b-yet', 'Yet to Start'], ['b-comp', 'Compliance Hero']].forEach(([n, b]) => dash.draw(n, (el) => {
+  if (!LB.ok('badges')) { el.textContent = '—'; return; }
+  const r = dash.data('badges').data.find((x) => x.badge === b); el.textContent = r ? LB.fmt0(r.learners) : '0';
+}));
+
+dash.draw('honour', (el) => {
+  el.replaceChildren();
+  if (!LB.ok('people', 'branches')) return;
+  const ppl = dash.data('people').data;
+  dash.data('branches').data.forEach((b) => {
+    const stars = ppl.filter((p) => p.branch === b.branch && p.badge === 'Star Learner');
+    const one = ppl.filter((p) => p.branch === b.branch && p.assigned - p.completed === 1);
+    const c = document.createElement('div'); c.className = 'la-card';
+    const h = document.createElement('h3'); h.textContent = b.branch; c.appendChild(h);
+    const sec = (title, list, cls) => {
+      const t = document.createElement('div'); t.style.cssText = 'font-weight:700;font-size:13px;margin-top:10px'; t.textContent = `${title} (${list.length})`; c.appendChild(t);
+      if (!list.length) { const n = document.createElement('div'); n.className = 'la-mute'; n.style.fontSize = '13px'; n.textContent = 'None yet'; c.appendChild(n); }
+      list.forEach((p) => { const s = document.createElement('span'); s.className = 'la-chip ' + cls; s.textContent = p.name; s.title = p.pending ? 'To go: ' + p.pending : 'All done'; c.appendChild(s); });
+    };
+    sec('★ Star Learners', stars, 'star'); sec('One course to go', one, '');
+    el.appendChild(c);
+  });
+});
+
+})();
+</script>
+
+<script>
+(() => {
+/* ---------- marathon ---------- */
+const LM = window.LA;
+const dfmt = (s) => { if (!s) return ''; const [y, m, d] = String(s).slice(0, 10).split('-').map(Number); return new Date(y, m - 1, d).toLocaleDateString('en-IN', {day: 'numeric', month: 'short', year: 'numeric'}); };
+const dayNo = (a, b) => Math.round((new Date(b + 'T00:00:00') - new Date(a + 'T00:00:00')) / 864e5);
+
+dash.draw('r-kick', (el) => {
+  const t = LM.today(), started = LM.ok('race_district') && dash.data('race_district').data[0].race_started === 'yes';
+  el.textContent = t > LM.END ? 'Race over: final results' : started ? `Day ${Math.min(dayNo(LM.START, t) + 1, dayNo(LM.START, LM.END) + 1)} of ${dayNo(LM.START, LM.END) + 1}` : t < LM.START ? `${dayNo(t, LM.START)} days to the start` : 'Starting gun not fired yet';
+});
+dash.draw('r-big', (el) => {
+  el.replaceChildren();
+  if (!LM.ok('race_district')) { el.textContent = '—'; return; }
+  const d = dash.data('race_district').data[0], started = d.race_started === 'yes';
+  const b = document.createElement('span'); b.className = 'la-num'; b.textContent = LM.fmt1(started ? d.km : d.route_km) + ' km';
+  b.setAttribute('data-source', 'race_district'); b.setAttribute('data-field', started ? 'km' : 'route_km'); b.setAttribute('data-row', '0');
+  const s = document.createElement('small'); s.textContent = started ? `run of ${LM.fmt1(d.route_km)} km` : 'for the district to run';
+  el.append(b, s);
+});
+dash.draw('r-bar', (el) => {
+  el.replaceChildren();
+  if (!LM.ok('race_district')) return;
+  const d = dash.data('race_district').data[0], started = d.race_started === 'yes', p = Math.min(100, d.pct);
+  const i = document.createElement('i'); i.style.width = p + '%'; el.appendChild(i);
+  [25, 50, 75, 100].forEach((t) => { const c = document.createElement('span'); c.className = 'cp' + (t === 100 ? ' end' : ''); c.style.left = t + '%'; c.textContent = t === 100 ? 'Finish' : t + '%'; el.appendChild(c); });
+  const s = document.createElement('span'); s.className = 'la-dsay';
+  if (started) {
+    const a = document.createElement('span'); a.textContent = LM.fmt1(d.pct) + '%'; a.setAttribute('data-source', 'race_district'); a.setAttribute('data-field', 'pct'); a.setAttribute('data-row', '0');
+    const b = document.createElement('span'); b.textContent = LM.fmt0(d.started); b.setAttribute('data-source', 'race_district'); b.setAttribute('data-field', 'started'); b.setAttribute('data-row', '0');
+    const c = document.createElement('span'); c.textContent = LM.fmt0(d.finished); c.setAttribute('data-source', 'race_district'); c.setAttribute('data-field', 'finished'); c.setAttribute('data-row', '0');
+    s.append(a, ' of the route covered · ', b, ' runners off the line · ', c, ' finished');
+  } else {
+    const r = document.createElement('span'); r.textContent = LM.fmt0(d.runners); r.setAttribute('data-source', 'race_district'); r.setAttribute('data-field', 'runners'); r.setAttribute('data-row', '0');
+    s.append(r, ' runners on the starting grid');
+  }
+  el.appendChild(s);
+});
+dash.draw('r-note', (el) => {
+  const started = LM.ok('race_district') && dash.data('race_district').data[0].race_started === 'yes';
+  el.textContent = started ? 'Each runner sits at the share of its branch route covered. Gold = leader.' : 'Starting grid: the km each branch has to run (the learning hours its learners still have pending).';
+});
+
+dash.draw('track', (el) => {
+  if (!LM.ok('race_branches', 'race_district')) { d3.select(el).selectAll('svg').remove(); return; }
+  const W = el.clientWidth; if (!W) return;
+  const tip = LM.tip(el);
+  const rows = dash.data('race_branches').data, started = dash.data('race_district').data[0].race_started === 'yes';
+  const narrow = W < 560, L = narrow ? 104 : 190, R = narrow ? 70 : 96, lane = 40, top = 6, H = top + rows.length * lane + 26;
+  const X = (p) => L + Math.min(1, p / 100) * (W - L - R);
+  let svg = d3.select(el).select('svg'); if (svg.empty()) svg = d3.select(el).insert('svg', ':first-child').attr('role', 'img');
+  svg.attr('aria-label', started ? 'Branch relay: share of each branch route covered' : 'Starting grid: km each branch has to run').attr('viewBox', `0 0 ${W} ${H}`).attr('height', H);
+  svg.selectAll('rect.trk').data([0]).join('rect').attr('class', 'trk').attr('x', L - 8).attr('y', top).attr('width', W - L - R + 16).attr('height', rows.length * lane).attr('rx', 12).style('fill', '#c8553d');
+  svg.selectAll('line.ln').data(d3.range(1, rows.length)).join('line').attr('class', 'ln').attr('x1', L - 8).attr('x2', W - R + 8).attr('y1', (k) => top + k * lane).attr('y2', (k) => top + k * lane).style('stroke', '#fff').style('stroke-opacity', .7).style('stroke-dasharray', '6 6');
+  svg.selectAll('g.cpt').data([25, 50, 75, 100]).join((e) => { const g = e.append('g').attr('class', 'cpt'); g.append('line'); g.append('text'); return g; })
+    .call((g) => { g.select('line').attr('x1', (t) => X(t)).attr('x2', (t) => X(t)).attr('y1', top).attr('y2', top + rows.length * lane).style('stroke', '#fff').style('stroke-opacity', (t) => t === 100 ? 1 : .35).style('stroke-width', (t) => t === 100 ? 4 : 1);
+      g.select('text').attr('x', (t) => X(t)).attr('y', H - 6).attr('text-anchor', 'middle').attr('font-size', 12).style('fill', '#cfc3f5').text((t) => t === 100 ? 'Finish' : t + '%'); });
+  const g = svg.selectAll('g.rn').data(rows, (d) => d.branch).join((e) => { const g = e.append('g').attr('class', 'rn'); g.append('text').attr('class', 'nm'); g.append('circle'); g.append('text').attr('class', 'rk'); g.append('text').attr('class', 'v'); return g; });
+  g.attr('transform', (d, i) => `translate(0,${top + i * lane + lane / 2})`);
+  g.select('text.nm').attr('x', 0).attr('y', 5).attr('font-size', 13.5).attr('font-weight', 700).style('fill', '#fff').text((d) => narrow && d.branch.length > 12 ? d.branch.slice(0, 11) + '…' : d.branch);
+  g.select('circle').attr('cx', (d) => X(started ? d.pct : 0)).attr('r', 14).style('fill', (d) => started && d.rank === 1 ? '#ffc83d' : '#9ff0d4').style('stroke', '#1d1250').style('stroke-width', 2.5);
+  g.select('text.rk').attr('x', (d) => X(started ? d.pct : 0)).attr('y', 5).attr('text-anchor', 'middle').attr('font-size', 13).attr('font-weight', 800).style('fill', '#1d1250').text((d) => started ? d.rank : '');
+  g.select('text.v').attr('x', W - R + 16).attr('y', 5).attr('font-size', 13.5).attr('font-weight', 800).style('fill', '#fff').text((d) => started ? LM.fmt1(d.pct) + '%' : LM.fmt0(d.route_km) + ' km');
+  g.on('pointermove', (ev, d) => tip.show(ev, d.branch, started ? [`Rank #${d.rank} · ${LM.fmt1(d.pct)}% of route`, `${LM.fmt1(d.km)} of ${LM.fmt1(d.route_km)} km`, `${d.started} of ${d.runners} runners started · ${d.finished} finished`] : [`${LM.fmt1(d.route_km)} km to run`, `${d.runners} runners`])).on('pointerleave', () => tip.hide());
+});
+
+dash.draw('stages', (el) => {
+  el.replaceChildren();
+  const s = dash.data('race_stages');
+  if (s.status !== 'ok' || !s.data.length) { const p = document.createElement('p'); p.className = 'la-mute'; p.textContent = 'Stage results appear here once the starting gun is fired. A stage closes every Monday.'; el.appendChild(p); return; }
+  s.data.forEach((r) => {
+    const d = document.createElement('div'); d.className = 'la-stg';
+    const h = document.createElement('div'); const b = document.createElement('b'); b.textContent = `Week ${r.week}`; h.append(b, ` · ${dfmt(r.from)} – ${r.to ? dfmt(r.to) : 'now'}${r.status === 'running' ? ' (running)' : ''}`);
+    const k = document.createElement('small'); k.style.display = 'block'; const kv = document.createElement('span'); kv.textContent = LM.fmt1(r.km) + ' km'; kv.setAttribute('data-source', 'race_stages'); kv.setAttribute('data-field', 'km'); kv.setAttribute('data-where', 'week=' + r.week); k.append(kv, ' run by the district');
+    d.append(h, k);
+    if (r.winner) { const w = document.createElement('div'); const wb = document.createElement('b'); wb.textContent = r.winner; w.append(r.status === 'running' ? 'Leading the stage: ' : 'Stage winner: ', wb, ` +${LM.fmt1(r.winner_pct)}% of its route (${LM.fmt1(r.winner_km)} km)`); d.appendChild(w); }
+    if (r.movers) { const m = document.createElement('small'); m.style.display = 'block'; m.textContent = 'Top movers: ' + r.movers; d.appendChild(m); }
+    el.appendChild(d);
+  });
+});
+
+dash.draw('top10', (el) => {
+  el.replaceChildren();
+  const started = LM.ok('race_district') && dash.data('race_district').data[0].race_started === 'yes';
+  if (!started || !LM.ok('runners')) { const p = document.createElement('p'); p.className = 'la-mute'; p.textContent = 'The top 10 appears once runners start moving.'; el.appendChild(p); return; }
+  const top = dash.data('runners').data.filter((r) => r.km > 0).slice(0, 10);
+  if (!top.length) { const p = document.createElement('p'); p.className = 'la-mute'; p.textContent = 'Nobody has completed a course since the start yet.'; el.appendChild(p); return; }
+  top.forEach((r, i) => {
+    const row = document.createElement('div'); row.className = 'la-tr';
+    const k = document.createElement('span'); k.className = 'la-rk' + (i < 3 ? ' g' + (i + 1) : ''); k.textContent = i + 1;
+    const n = document.createElement('span'); const nb = document.createElement('b'); nb.textContent = r.name; const sm = document.createElement('small'); sm.textContent = r.branch; n.append(nb, sm);
+    r.medals.split(' ').filter(Boolean).forEach((m) => { const md = document.createElement('span'); md.className = 'la-md ' + m; md.textContent = m; n.appendChild(md); });
+    const v = document.createElement('b'); v.className = 'la-num'; v.textContent = LM.fmt1(r.km) + ' km'; v.setAttribute('data-source', 'runners'); v.setAttribute('data-field', 'km'); v.setAttribute('data-where', 'id=' + encodeURIComponent(r.id));
+    row.append(k, n, v); el.appendChild(row);
+  });
+});
+
+dash.draw('r-msg', {
+  mount(el) {
+    const say = (t) => { el.textContent = t; };
+    const write = async (path, data) => {
+      const db = await claude.use('db'); if (!db) throw new Error('no db');
+      await db.doc(path).set(data);
+    };
+    document.querySelectorAll('#btn-start').forEach((b) => b.addEventListener('click', async () => {
+      const t = LM.today();
+      if (t < LM.START) { say(`The race starts on ${dfmt(LM.START)}. Fire the starting gun on or after that day, once that day's export is uploaded.`); return; }
+      if (dash.data('race_district').status === 'ok' && dash.data('race_district').data[0].race_started === 'yes') { say('The starting gun has already been fired.'); return; }
+      if (!LM.ok('people')) { say('Learner data is still loading. Try again in a moment.'); return; }
+      const done = dash.data('people').data.map((p) => p.id + '=' + p.done_list).join(';');
+      b.disabled = true; say('Saving the starting line…');
+      try { await write('data/marathon/start/line', {at: new Date().toISOString(), done}); say(`And they're off! The starting line is set from the current learner file.`); }
+      catch (e) { say("That wasn't saved. Only editors of this dashboard can start the race."); }
+      b.disabled = false;
+    }));
+    document.querySelectorAll('#btn-stage').forEach((b) => b.addEventListener('click', async () => {
+      if (!(dash.data('race_district').status === 'ok' && dash.data('race_district').data[0].race_started === 'yes')) { say('Fire the starting gun first.'); return; }
+      if (!LM.ok('runners', 'race_weeks')) { say('Data is still loading. Try again in a moment.'); return; }
+      const n = dash.data('race_weeks').data.length + 1;
+      const km = dash.data('runners').data.filter((r) => r.km > 0).map((r) => r.id + ':' + r.km).join(';');
+      b.disabled = true; say(`Closing week ${n}…`);
+      try { await write('data/marathon/weeks/w' + String(n).padStart(2, '0'), {week: n, closed: LM.today(), km}); say(`Week ${n} closed. Its results are now in Weekly stages.`); }
+      catch (e) { say("That wasn't saved. Only editors of this dashboard can close a stage."); }
+      b.disabled = false;
+    }));
+    return {};
+  },
+  update() {}
+});
+
+})();
+</script>
+
+<script>
+(() => {
+/* ---------- reminders ---------- */
+const LR = window.LA;
+document.querySelectorAll('#rstatus').forEach((s) => s.addEventListener('change', () => dash.setParams({rstatus: s.value})));
+const pickList = () => {
+  const p = dash.params(), b = p.rbranch || '', m = p.rmodule || '', st = p.rstatus || 'pending';
+  if (!LR.ok('people')) return [];
+  const field = st === '0' ? 'not_started' : st === '1' ? 'in_progress' : 'pending';
+  return dash.data('people').data.filter((x) => (!b || x.branch === b) && x[field] && (!m || x[field].split('; ').includes(m)))
+    .map((x) => ({p: x, list: x[field]})).sort((a, c) => a.p.branch.localeCompare(c.p.branch) || c.p.pending_hours - a.p.pending_hours || a.p.name.localeCompare(c.p.name));
+};
+dash.draw('rbranch', (sel) => {
+  const b = dash.data('branches');
+  sel.replaceChildren(new Option('All branches', ''), ...(b.status === 'ok' ? b.data.map((r) => r.branch).sort() : []).map((n) => new Option(n, n)));
+  sel.value = dash.params().rbranch || ''; sel.onchange = () => dash.setParams({rbranch: sel.value || null});
+});
+dash.draw('rmodule', (sel) => {
+  const m = dash.data('modules');
+  sel.replaceChildren(new Option('Any course', ''), ...(m.status === 'ok' ? m.data.map((r) => r.module).sort() : []).map((n) => new Option(n.replace(/_/g, ' '), n)));
+  sel.value = dash.params().rmodule || ''; sel.onchange = () => dash.setParams({rmodule: sel.value || null});
+  document.querySelectorAll('#rstatus').forEach((s) => { s.value = dash.params().rstatus || 'pending'; });
+});
+dash.draw('rcount', (el) => {
+  if (!LR.ok('people')) { el.textContent = '—'; return; }
+  const l = pickList(); el.textContent = `${LR.fmt0(l.length)} learner${l.length === 1 ? '' : 's'} on this reminder list`;
+});
+dash.draw('rtable', (tb) => {
+  tb.replaceChildren();
+  pickList().forEach(({p, list}) => {
+    const tr = document.createElement('tr'); tr.setAttribute('data-key', p.id);
+    const a = document.createElement('td'); const ab = document.createElement('b'); ab.textContent = p.name; const am = document.createElement('div'); am.className = 'la-mute'; am.style.fontSize = '12.5px'; am.textContent = `${p.designation} · ${p.email || 'no email on file'}`; a.append(ab, am);
+    const b = document.createElement('td'); b.textContent = p.branch;
+    const c = document.createElement('td'); c.textContent = list.replace(/_/g, ' ');
+    const d = document.createElement('td'); d.className = 'n la-num'; d.textContent = LR.fmt1(p.pending_hours) + ' h';
+    tr.append(a, b, c, d); tb.appendChild(tr);
+  });
+});
+dash.draw('remails', (ta) => { ta.value = [...new Set(pickList().map(({p}) => p.email).filter(Boolean))].join('; '); });
+dash.draw('rmsg', {
+  mount(el) {
+    const say = (t) => { el.textContent = t; };
+    document.querySelectorAll('#btn-dl').forEach((b) => b.addEventListener('click', async () => {
+      const l = pickList(); if (!l.length) { say('Nobody is on this list.'); return; }
+      const q = (v) => '"' + String(v ?? '').replace(/"/g, '""') + '"';
+      const csv = ['Name,Email,Employee ID,Branch,Designation,Courses not completed,Learning hours left'].concat(l.map(({p, list}) => [p.name, p.email, p.id, p.branch, p.designation, list.replace(/_/g, ' '), p.pending_hours].map(q).join(','))).join('\r\n');
+      const prm = dash.params();
+      const name = `Reminder list - ${prm.rbranch || 'Eastern District'}${prm.rmodule ? ' - ' + prm.rmodule : ''}.csv`.replace(/[^\w .()-]/g, '');
+      try { const dl = await claude.use('downloads'); if (!dl) throw new Error('none'); await dl.save({filename: name, data: '﻿' + csv}); say(`Downloaded ${l.length} learners.`); }
+      catch (e) { say('The download was cancelled or is not available here. You can still copy the email addresses below.'); }
+    }));
+    document.querySelectorAll('#btn-copy').forEach((b) => b.addEventListener('click', async () => {
+      const ta = document.querySelector('[data-draw="remails"]'); if (!ta || !ta.value) { say('Nobody is on this list.'); return; }
+      try { await navigator.clipboard.writeText(ta.value); say(`Copied ${ta.value.split('; ').length} email addresses. Paste them into the BCC line.`); }
+      catch (e) { ta.focus(); ta.select(); say('Copying is blocked here: the addresses are selected, so press Ctrl+C (Cmd+C on a Mac).'); }
+    }));
+    return {};
+  },
+  update() {}
+});
+
+})();
+</script>
+<script>
+(() => {
+/* ---------- weekly update panel ---------- */
+dash.draw('admin-msg', {
+  mount(el) {
+    const say = (t) => { el.textContent = t; };
+    document.querySelectorAll('#export-file').forEach((inp) => inp.addEventListener('change', () => {
+      const f = inp.files && inp.files[0]; if (!f) return;
+      say('Reading ' + f.name + '…');
+      f.arrayBuffer().then((b) => { const n = window.LA_loadExport(XLSX.read(b, {type: 'array'})); say(`Loaded ${n.toLocaleString('en-IN')} learner-course rows from ${f.name}. The page now shows this export. Close the stage if it's Monday, then download data.xlsx.`); })
+        .catch((e) => say('That file could not be used: ' + e.message));
+    }));
+    document.querySelectorAll('#btn-save').forEach((b) => b.addEventListener('click', () => {
+      try { XLSX.writeFile(window.LA_toWorkbook(), 'data.xlsx'); say('data.xlsx downloaded. Upload it to your GitHub repository in place of the old one.'); document.querySelectorAll('#save-banner').forEach((x) => { x.hidden = true; }); }
+      catch (e) { say('Could not build data.xlsx: ' + e.message); }
+    }));
+    return {};
+  },
+  update() {}
+});
+
+})();
+</script>
+</body>
+</html>
